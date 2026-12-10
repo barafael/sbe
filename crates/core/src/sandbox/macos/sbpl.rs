@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use sbpl::ops::{QuoteError, quote, quote_regex};
+
 use crate::{
     config::{PathKind, SandboxPath},
     error::CoreError,
@@ -79,8 +81,8 @@ fn write_shared_temp_deny(
     writeln!(sb, "    (require-all").ok();
     writeln!(sb, "        {filter}").ok();
     for exception in exceptions {
-        let exception = validated_sbpl_path(exception)?;
-        writeln!(sb, "        (require-not (subpath \"{exception}\"))").ok();
+        let exception = quote(sbpl_path(exception)?);
+        writeln!(sb, "        (require-not (subpath {exception}))").ok();
     }
     writeln!(sb, "    )").ok();
     writeln!(sb, ")").ok();
@@ -311,47 +313,30 @@ fn section_misc(sb: &mut String) {
 /// - `Literal` → `(literal "/path")` (exact file match only)
 /// - `Regex`   → `(regex #"pattern")` (regex match against absolute path)
 fn write_sandbox_path(sb: &mut String, sp: &SandboxPath, indent: &str) -> Result<(), CoreError> {
-    let encoded = validated_sbpl_path(&sp.path)?;
+    let path = sbpl_path(&sp.path)?;
     match sp.kind {
-        PathKind::Subpath => {
-            writeln!(sb, "{indent}(subpath \"{encoded}\")").ok();
-        }
-        PathKind::Literal => {
-            writeln!(sb, "{indent}(literal \"{encoded}\")").ok();
-        }
-        PathKind::Regex => {
-            writeln!(sb, "{indent}(regex #\"{encoded}\")").ok();
-        }
-    }
+        PathKind::Subpath => writeln!(sb, "{indent}(subpath {})", quote(path)).ok(),
+        PathKind::Literal => writeln!(sb, "{indent}(literal {})", quote(path)).ok(),
+        PathKind::Regex => writeln!(sb, "{indent}(regex {})", quote_regex(path)).ok(),
+    };
     Ok(())
 }
 
-fn validated_sbpl_path(path: &Path) -> Result<String, CoreError> {
+/// The text of `path`, if it can stand in a profile: UTF-8 without control characters.
+fn sbpl_path(path: &Path) -> Result<&str, CoreError> {
     let raw = path.to_str().ok_or_else(|| {
         CoreError::ProfileLint(format!(
-            "macOS SBPL does not support non-UTF-8 path: {:?}",
-            path
+            "macOS SBPL does not support non-UTF-8 path: {path:?}"
         ))
     })?;
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
-        return Err(CoreError::ProfileLint(format!(
-            "SBPL path contains a control character: {:?}",
-            path
-        )));
+    // `sbpl::ops::try_quote` refuses ASCII control characters only.
+    match raw.char_indices().find(|(_, c)| c.is_control()) {
+        Some((offset, character)) => Err(CoreError::UnquotablePath {
+            path: path.to_path_buf(),
+            source: QuoteError { offset, character },
+        }),
+        None => Ok(raw),
     }
-    Ok(encode_sbpl_string(raw))
-}
-
-fn encode_sbpl_string(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => encoded.push_str("\\\\"),
-            '"' => encoded.push_str("\\\""),
-            _ => encoded.push(ch),
-        }
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -630,7 +615,7 @@ mod tests {
     #[test]
     fn test_should_reject_non_utf8_paths() {
         let path = PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]));
-        assert!(validated_sbpl_path(&path).is_err());
+        assert!(sbpl_path(&path).is_err());
     }
 
     #[test]
@@ -653,5 +638,67 @@ mod tests {
 
         assert!(sbpl.contains(&format!("(subpath \"{}\")", alias.display())));
         assert!(sbpl.contains(&format!("(subpath \"{}\")", canonical_protected.display())));
+    }
+
+    /// Reads a generated profile back; a syntax error or an unknown operation or filter fails the
+    /// test.
+    fn parsed(sbpl: &str) -> sbpl::ops::Analysis {
+        use sbpl::{DiagnosticCode, Severity, lint::lint};
+
+        let tree = sbpl::parse(sbpl);
+        let analysis = sbpl::ops::analyze(&tree);
+        let findings: Vec<_> = lint(&tree, &analysis, Default::default())
+            .into_iter()
+            .chain(tree.errors().cloned())
+            .filter(|finding| finding.severity != Severity::Info)
+            // Reading and, in some modes, the network are open by design.
+            .filter(|finding| finding.code != DiagnosticCode::OperationWithoutFilters)
+            .collect();
+        assert!(findings.is_empty(), "{findings:#?}\n{sbpl}");
+        assert!(analysis.complete());
+        analysis
+    }
+
+    #[test]
+    fn every_profile_is_clean_sbpl() {
+        let home = PathBuf::from("/Users/test");
+        let pwd = PathBuf::from("/Users/test/project");
+        for eco in Ecosystem::ALL {
+            for mode in [SecurityMode::Strict, SecurityMode::Standard] {
+                for network in [
+                    NetworkMode::AllowAll,
+                    NetworkMode::DenyAll,
+                    NetworkMode::Proxy,
+                    NetworkMode::DirectHttps443,
+                ] {
+                    let mut profile = SandboxProfile::for_ecosystem(eco, &home, &pwd);
+                    profile.network_mode = network;
+                    parsed(&generate(&profile, Some(12345), mode).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hostile_path_adds_no_rule() {
+        let hostile = r#"/tmp/a\")) (allow default) (deny file-read* (literal "/b"#;
+        let home = PathBuf::from("/Users/test");
+        let pwd = PathBuf::from("/Users/test/project");
+        let rules = |path: &str| {
+            let mut profile = SandboxProfile::for_ecosystem(Ecosystem::Node, &home, &pwd);
+            profile
+                .allow_write
+                .push(SandboxPath::file(PathBuf::from(path)));
+            parsed(&generate(&profile, Some(12345), strict_options()).unwrap()).rules
+        };
+
+        let with_hostile = rules(hostile);
+        assert_eq!(with_hostile.len(), rules("/tmp/plain").len());
+        assert!(
+            with_hostile
+                .iter()
+                .flat_map(|rule| &rule.filters)
+                .any(|filter| filter.args.iter().any(|arg| arg.as_str() == Some(hostile)))
+        );
     }
 }

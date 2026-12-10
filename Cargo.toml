@@ -44,6 +44,9 @@ base64 = "0.23.1"
 getrandom = "0.4.4"
 idna = "1.1.0"
 
+# SBPL quoting and parsing for the macOS backend.
+sbpl = "0.1.0"
+
 # workspace crates
 sbe-core = { path = "crates/core", version = "0.5.2" }
 sbe-proxy = { path = "crates/proxy", version = "0.5.2" }

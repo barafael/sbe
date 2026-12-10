@@ -48,6 +48,15 @@ pub enum CoreError {
     #[error("profile lint failed: {0}")]
     ProfileLint(String),
 
+    /// A path cannot be written as an SBPL string.
+    #[cfg(target_os = "macos")]
+    #[error("path {path:?} cannot be written into the sandbox profile")]
+    UnquotablePath {
+        path: std::path::PathBuf,
+        #[source]
+        source: sbpl::ops::QuoteError,
+    },
+
     /// I/O failure while preparing or running the sandboxed process.
     #[error("sandbox I/O: {0}")]
     Io(#[from] std::io::Error),
